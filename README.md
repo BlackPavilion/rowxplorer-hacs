@@ -138,8 +138,13 @@ The vacuum supports `start`, `pause`, `stop`, `return_to_base`, `locate`,
 - **`cannot_connect`** — check the robot ID, the MQTT endpoint and that the
   robot is online. The integration opens a WebSocket to the SEB cloud; a
   firewall blocking outbound 443 will prevent it from working.
-- **Commands seem delayed** — commands are fire-and-forget; the state is
-  refreshed right after sending and then on every poll.
+- **Commands seem delayed** — after sending `start`, `pause`, `stop`,
+  `return_to_base` or `clean_spot` the integration waits up to 15 s for the
+  robot to report the new state. If nothing changes it reconnects the MQTT
+  session and retries once; if the robot still does not react the action fails
+  with *«El robot no ha aplicado el comando …»* instead of pretending it
+  worked. `locate` cannot be verified because the beep does not change the
+  robot state.
 - **Enable debug logging**:
 
   ```yaml

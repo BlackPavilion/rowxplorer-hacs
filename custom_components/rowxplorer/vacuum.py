@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 from homeassistant.components.vacuum import (
@@ -20,6 +21,11 @@ from .const import (
 )
 from .coordinator import RowxplorerCoordinator
 from .entity import RowxplorerEntity
+
+# Robot states that count as "the command did what it should".
+CLEANING_STATES = {"CLEANING"}
+DOCKING_STATES = {"DOCKING", "CHARGING"}
+STOPPED_STATES = {"STOP", "STANDBY", "PAUSE"}
 
 
 async def async_setup_entry(
@@ -97,32 +103,71 @@ class RowxplorerVacuum(RowxplorerEntity, StateVacuumEntity):
         )
         return power.upper()
 
+    def _state(self) -> str:
+        """Return the current robot state, upper-cased."""
+        status = self.coordinator.data
+        return (status.execution_state or "").upper() if status else ""
+
+    async def _async_send(
+        self,
+        func: Any,
+        *,
+        description: str,
+        expected_states: set[str],
+    ) -> None:
+        """Send a command, verifying it only when the robot has to change."""
+        def expected(status: Any) -> bool:
+            return (status.execution_state or "").upper() in expected_states
+
+        if self._state() in expected_states:
+            # Already there (e.g. Pause while docked): nothing to verify.
+            await self.coordinator.async_run_command(func)
+            return
+        await self.coordinator.async_run_verified_command(
+            func, description=description, expected=expected
+        )
+
     async def async_start(self) -> None:
         """Start a full cleaning job."""
-        await self.coordinator.async_run_command(
-            self.coordinator.client.transport.clean_all,
-            power=self._power(),
+        await self._async_send(
+            partial(self.coordinator.client.transport.clean_all, power=self._power()),
+            description="iniciar la limpieza",
+            expected_states=CLEANING_STATES,
         )
 
     async def async_pause(self) -> None:
         """Pause the current cleaning job."""
-        await self.coordinator.async_run_command(self.coordinator.client.stop)
+        await self._async_send(
+            self.coordinator.client.stop,
+            description="pausar la limpieza",
+            expected_states=STOPPED_STATES,
+        )
 
     async def async_stop(self, **kwargs: Any) -> None:
         """Stop the current cleaning job."""
-        await self.coordinator.async_run_command(self.coordinator.client.abort)
+        await self._async_send(
+            self.coordinator.client.abort,
+            description="detener la limpieza",
+            expected_states=STOPPED_STATES,
+        )
 
     async def async_return_to_base(self, **kwargs: Any) -> None:
         """Send the robot back to its dock."""
-        await self.coordinator.async_run_command(self.coordinator.client.go_home)
+        await self._async_send(
+            self.coordinator.client.go_home,
+            description="volver a la base",
+            expected_states=DOCKING_STATES,
+        )
 
     async def async_locate(self, **kwargs: Any) -> None:
         """Make the robot beep."""
+        # The beep does not change the status, so it cannot be verified.
         await self.coordinator.async_run_command(self.coordinator.client.localize)
 
     async def async_clean_spot(self, **kwargs: Any) -> None:
         """Start a spot cleaning job."""
-        await self.coordinator.async_run_command(
-            self.coordinator.client.transport.clean_spot,
-            power=self._power(),
+        await self._async_send(
+            partial(self.coordinator.client.transport.clean_spot, power=self._power()),
+            description="iniciar limpieza localizada",
+            expected_states=CLEANING_STATES,
         )

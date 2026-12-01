@@ -39,6 +39,11 @@ from .rowxplorer_lib import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Commands are fire-and-forget, so verify the robot really changed state.
+VERIFY_POLL_INTERVAL = 2.0
+VERIFY_TIMEOUT = 15.0
+COMMAND_ATTEMPTS = 2
+
 
 class RowxplorerCoordinator(DataUpdateCoordinator[RobotStatus]):
     """Poll the SEB cloud for the robot status and send commands."""
@@ -129,28 +134,31 @@ class RowxplorerCoordinator(DataUpdateCoordinator[RobotStatus]):
         self._update_poll_interval(status)
         self.async_set_updated_data(status)
 
+    async def _async_fetch_status(self) -> RobotStatus:
+        """Fetch the robot status (caller holds the command lock)."""
+        try:
+            return await self.hass.async_add_executor_job(self.client.status)
+        except AuthenticationError as err:
+            raise ConfigEntryAuthFailed(str(err)) from err
+        except Exception as err:  # noqa: BLE001 - transport boundary
+            # Force a clean reconnect on the next poll: a half-open
+            # WebSocket would otherwise keep failing forever.
+            await self.hass.async_add_executor_job(self.client.transport.disconnect)
+            raise UpdateFailed(f"Error communicating with the robot: {err}") from err
+
     async def _async_update_data(self) -> RobotStatus:
         """Fetch the current robot status."""
         async with self._command_lock:
             try:
-                status = await self.hass.async_add_executor_job(self.client.status)
-            except AuthenticationError as err:
-                raise ConfigEntryAuthFailed(str(err)) from err
-            except Exception as err:  # noqa: BLE001 - transport boundary
-                # Force a clean reconnect on the next poll: a half-open
-                # WebSocket would otherwise keep failing forever.
-                await self.hass.async_add_executor_job(
-                    self.client.transport.disconnect
-                )
+                status = await self._async_fetch_status()
+            except UpdateFailed:
                 self._consecutive_failures += 1
                 delay = min(
                     OFFLINE_BACKOFF_MAX,
                     OFFLINE_BACKOFF_BASE * (2 ** (self._consecutive_failures - 1)),
                 )
                 self.update_interval = timedelta(seconds=delay)
-                raise UpdateFailed(
-                    f"Error communicating with the robot: {err}"
-                ) from err
+                raise
         self._consecutive_failures = 0
         self._update_poll_interval(status)
         return status
@@ -175,6 +183,56 @@ class RowxplorerCoordinator(DataUpdateCoordinator[RobotStatus]):
                 ) from err
         await self.async_request_refresh()
         return result
+
+    async def async_run_verified_command(
+        self,
+        func: Callable[..., Any],
+        *,
+        description: str,
+        expected: Callable[[RobotStatus], bool],
+        timeout: float = VERIFY_TIMEOUT,
+        attempts: int = COMMAND_ATTEMPTS,
+    ) -> RobotStatus:
+        """Send a command and confirm the robot actually applied it.
+
+        MQTT publishes always succeed, even if the robot ignores the message
+        (half-open session, robot wedged, ...). After publishing, poll the
+        status until ``expected`` matches. If it never does, drop the MQTT
+        session (so the retry uses a fresh one) and try once more; then raise
+        so Home Assistant reports the failure instead of a silent no-op.
+        """
+        status: RobotStatus | None = None
+        loop = asyncio.get_running_loop()
+        for attempt in range(1, attempts + 1):
+            if attempt > 1:
+                _LOGGER.warning(
+                    "Robot %s did not react to %s, reconnecting and retrying",
+                    self.robot_id,
+                    description,
+                )
+                await self.hass.async_add_executor_job(
+                    self.client.transport.disconnect
+                )
+            await self.async_run_command(func)
+
+            deadline = loop.time() + timeout
+            while True:
+                await asyncio.sleep(VERIFY_POLL_INTERVAL)
+                async with self._command_lock:
+                    status = await self._async_fetch_status()
+                if expected(status):
+                    self._consecutive_failures = 0
+                    self._update_poll_interval(status)
+                    self.async_set_updated_data(status)
+                    return status
+                if loop.time() >= deadline:
+                    break
+
+        state = status.execution_state if status else "desconocido"
+        raise HomeAssistantError(
+            f"El robot no ha aplicado el comando «{description}» (sigue en "
+            f"{state}). Comprueba que está encendido y conectado a la nube."
+        )
 
     async def async_shutdown(self) -> None:
         """Close the MQTT connection when the entry is unloaded."""
