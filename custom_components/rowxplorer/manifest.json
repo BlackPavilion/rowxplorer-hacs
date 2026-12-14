@@ -1,6 +1,9 @@
 {
   "domain": "rowxplorer",
   "name": "Rowxplorer",
+  "categories": [
+    "appliances_cleaning.cleaning"
+  ],
   "codeowners": [
     "@BlackPavilion"
   ],
