@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -144,8 +146,13 @@ async def async_setup_entry(
 ) -> None:
     """Set up the sensors."""
     async_add_entities(
-        RowxplorerSensor(entry.runtime_data, description)
-        for description in SENSORS
+        [
+            *(
+                RowxplorerSensor(entry.runtime_data, description)
+                for description in SENSORS
+            ),
+            RowxplorerFirmwareSensor(entry.runtime_data),
+        ]
     )
 
 
@@ -184,3 +191,48 @@ class RowxplorerSensor(RowxplorerEntity, SensorEntity):
                     "limit": accessory.get("limit"),
                 }
         return None
+
+
+class RowxplorerFirmwareSensor(RowxplorerEntity, SensorEntity):
+    """Firmware version of the robot, read from the AWS IoT shadow."""
+
+    _attr_translation_key = "firmware"
+    _attr_icon = "mdi:chip"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: RowxplorerCoordinator) -> None:
+        """Initialize the sensor."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.robot_id}_firmware"
+
+    @property
+    def native_value(self) -> str | None:
+        """Return the installed WiFi firmware version (e.g. ``2.7.2``)."""
+        firmware = self.coordinator.firmware
+        if not firmware:
+            return None
+        version = str(firmware.get("version", ""))
+        match = re.search(r"\d+(?:\.\d+)+", version)
+        return match.group(0) if match else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return firmware details (full version, files, update date)."""
+        firmware = self.coordinator.firmware
+        if not firmware:
+            return None
+        updated = firmware.get("updateDate")
+        return {
+            "version": firmware.get("version"),
+            "files": {
+                file.get("type"): file.get("version")
+                for file in firmware.get("files", [])
+                if isinstance(file, dict)
+            },
+            "update_date": (
+                datetime.fromtimestamp(updated, tz=timezone.utc).date().isoformat()
+                if isinstance(updated, (int, float))
+                else None
+            ),
+            "priority": firmware.get("priority"),
+        }

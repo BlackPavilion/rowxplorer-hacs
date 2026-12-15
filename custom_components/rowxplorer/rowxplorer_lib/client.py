@@ -88,6 +88,17 @@ class RowxplorerClient:
         inner = data.get("data", data)
         return RobotStatus.from_dict(inner if isinstance(inner, dict) else {"raw": str(inner)})
 
+    # -- firmware ----------------------------------------------------------
+    def firmware(self) -> dict[str, Any]:
+        """Return the robot firmware info from the AWS IoT shadow.
+
+        The ``state.reported.firmware`` dict: ``version`` (e.g.
+        ``VAC001_WIFI_2.7.2``), ``files`` (``ui``/``wifi`` versions),
+        ``priority`` and ``updateDate`` (epoch seconds). Empty when the
+        shadow reports nothing.
+        """
+        return self._t.firmware()
+
     # -- commands ----------------------------------------------------------
     def clean_all(self) -> dict[str, Any]:
         return self._t.clean_all()

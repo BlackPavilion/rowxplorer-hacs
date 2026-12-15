@@ -428,6 +428,46 @@ class SebMqttClient:
         """Cleaning history (``getHistory`` -> ``history``)."""
         return self.request("getHistory", "history", timeout=timeout)
 
+    def firmware(self, timeout: float | None = None) -> dict[str, Any]:
+        """Robot firmware info from the AWS IoT shadow (``reported``).
+
+        Publishes ``{}`` to ``$aws/things/<product>-<robot>/shadow/get`` and
+        waits for the ``.../shadow/get/accepted`` response, returning the
+        ``state.reported.firmware`` dict (``version``, ``files``,
+        ``priority``, ``updateDate``). Empty dict when the shadow reports
+        nothing.
+        """
+        self._ensure_connected()
+        timeout = self.config.timeout if timeout is None else timeout
+        thing = f"{self.config.product_id}-{self.config.robot_id}"
+        pub_topic = f"$aws/things/{thing}/shadow/get"
+        sub_topic = f"$aws/things/{thing}/shadow/get/accepted"
+        ev = threading.Event()
+        slot: dict[str, Any] = {}
+        with self._lock:
+            client = self._client
+            if client is None:
+                raise RowxplorerConnectionError(
+                    f"not connected when requesting {sub_topic}"
+                )
+            self._waiters.setdefault(sub_topic, []).append((ev, slot))
+        self._subscribe(sub_topic)
+        info = client.publish(pub_topic, "{}", qos=0)
+        if getattr(info, "rc", 0) != 0:
+            self._drop_waiter(sub_topic, ev)
+            raise RowxplorerConnectionError(f"publish to {pub_topic} failed (rc={info.rc})")
+        if not ev.wait(timeout):
+            self._drop_waiter(sub_topic, ev)
+            raise RowxplorerConnectionError(
+                f"no shadow response on {sub_topic} within {timeout}s"
+            )
+        data = slot.get("data")
+        if not isinstance(data, dict):
+            raise RowxplorerConnectionError(f"invalid shadow response on {sub_topic}")
+        reported = data.get("state", {}).get("reported", {})
+        firmware = reported.get("firmware", {}) if isinstance(reported, dict) else {}
+        return firmware if isinstance(firmware, dict) else {}
+
     # -- high-level: commands (fire & forget on the ``command`` topic) ------------
     def command(self, payload: dict[str, Any] | str) -> dict[str, Any]:
         """Publish a command to the ``command`` topic.

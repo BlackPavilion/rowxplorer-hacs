@@ -12,6 +12,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
@@ -43,6 +44,9 @@ _LOGGER = logging.getLogger(__name__)
 VERIFY_POLL_INTERVAL = 2.0
 VERIFY_TIMEOUT = 15.0
 COMMAND_ATTEMPTS = 2
+# The firmware shadow changes rarely (only on OTA updates), so refresh it
+# every few hours instead of on every status poll.
+FIRMWARE_REFRESH_INTERVAL = timedelta(hours=6)
 
 
 class RowxplorerCoordinator(DataUpdateCoordinator[RobotStatus]):
@@ -88,6 +92,14 @@ class RowxplorerCoordinator(DataUpdateCoordinator[RobotStatus]):
             update_interval=timedelta(
                 seconds=max(self._active_scan_interval, IDLE_SCAN_INTERVAL)
             ),
+        )
+
+        # Firmware info comes from the AWS IoT shadow (a separate MQTT
+        # request), refreshed on a slow cadence instead of every status poll.
+        self.firmware: dict[str, Any] | None = None
+        self._firmware_remove: Callable[[], None] | None = None
+        self._firmware_remove = async_track_time_interval(
+            self.hass, self.async_update_firmware, FIRMWARE_REFRESH_INTERVAL
         )
 
     @property
@@ -163,6 +175,21 @@ class RowxplorerCoordinator(DataUpdateCoordinator[RobotStatus]):
         self._update_poll_interval(status)
         return status
 
+    async def async_update_firmware(self) -> None:
+        """Read the firmware info from the robot's AWS IoT shadow.
+
+        Failures are logged and ignored: the firmware sensor simply stays
+        unavailable until the next successful read.
+        """
+        try:
+            firmware = await self.hass.async_add_executor_job(self.client.firmware)
+        except Exception as err:  # noqa: BLE001 - transport boundary
+            _LOGGER.debug("Could not read the firmware shadow: %s", err)
+            return
+        if firmware:
+            self.firmware = firmware
+            self.async_set_updated_data(self.data)
+
     async def async_run_command(
         self, func: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> Any:
@@ -236,6 +263,9 @@ class RowxplorerCoordinator(DataUpdateCoordinator[RobotStatus]):
 
     async def async_shutdown(self) -> None:
         """Close the MQTT connection when the entry is unloaded."""
+        if self._firmware_remove is not None:
+            self._firmware_remove()
+            self._firmware_remove = None
         self.client.transport.status_callback = None
         await super().async_shutdown()
         await self.hass.async_add_executor_job(self.client.transport.disconnect)

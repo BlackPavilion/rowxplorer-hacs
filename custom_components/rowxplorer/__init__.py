@@ -25,6 +25,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: RowxplorerConfigEntry) -
     if isinstance(coordinator.last_exception, ConfigEntryAuthFailed):
         await coordinator.async_shutdown()
         raise coordinator.last_exception
+    # Read the firmware shadow once at startup so the firmware sensor has a
+    # value right away (the periodic refresh keeps it current afterwards).
+    await coordinator.async_update_firmware()
 
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
